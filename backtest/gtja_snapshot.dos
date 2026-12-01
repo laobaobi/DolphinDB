@@ -1,0 +1,104 @@
+// 国泰君安表 1 的逐快照中间量。逐笔原料留在服务端，只输出股票日统计。
+def gjDaily(d, market, syms){
+    s=loadTable("dfs://demo_level2_stock_db","snapshot")
+    // 同一股票的 3 秒槽内选最新快照，不把缺档时点补成成交零。
+    q0=select security_id,trade_time,update_time,total_amt,last_price,total_buy_qty,total_sell_qty,
+        wtavg_buy_price,wtavg_sell_price,buy_price,buy_qty,sell_price,sell_qty,bar(trade_time,3000) as slot
+      from s where trade_date=d,exchange=market,security_id in syms,
+        ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+         (trade_time>=13:00:00.000 and trade_time<14:57:00.000))
+    q=select * from q0 context by security_id,slot csort trade_time,update_time limit -1
+    // 只对同一连续竞价时段中相邻网格的累计成交额作差，排除首槽和缺口。
+    txn=select security_id,slot,last_price,total_buy_qty,total_sell_qty,wtavg_buy_price,wtavg_sell_price,
+        buy_price,buy_qty,sell_price,sell_qty,iif(long(slot)-long(prev(slot))==3000 and
+        total_amt>=prev(total_amt) and prev(total_amt)>=0,round(total_amt-prev(total_amt),2),double(NULL)) as cash3s
+      from q context by security_id csort slot
+
+    // 缺失或零报价的档位不视为有效十档。买一卖一指标可以用不满十档但双边有效的快照。
+    b1=rowAt(txn.buy_price,take(0,size(txn)))
+    a1=rowAt(txn.sell_price,take(0,size(txn)))
+    inside=b1>0 and a1>=b1
+    bFull=inside and rowSize(txn.buy_price)==10 and rowSize(txn.buy_qty)==10 and
+        rowMin(txn.buy_price)>0 and rowCount(txn.buy_price)==10 and rowMin(txn.buy_qty)>0 and rowCount(txn.buy_qty)==10
+    aFull=inside and rowSize(txn.sell_price)==10 and rowSize(txn.sell_qty)==10 and
+        rowMin(txn.sell_price)>0 and rowCount(txn.sell_price)==10 and rowMin(txn.sell_qty)>0 and rowCount(txn.sell_qty)==10
+    has20=bFull and aFull
+    bq=iif(bFull,rowSum(txn.buy_qty),double(NULL))
+    aq=iif(aFull,rowSum(txn.sell_qty),double(NULL))
+    bc=iif(bFull,rowWsum(txn.buy_price,txn.buy_qty),double(NULL))
+    ac=iif(aFull,rowWsum(txn.sell_price,txn.sell_qty),double(NULL))
+    bm=bc/bq
+    am=ac/aq
+    mid=iif(inside,(a1+b1)/2.0,double(NULL))
+
+    // 20 档尺寸在同一快照上按总体中心矩计算，先缩放股数以提高数值稳定性。
+    unitedMean=(bq+aq)/20.0
+    bidCentered=(txn.buy_qty-unitedMean)/10000.0
+    askCentered=(txn.sell_qty-unitedMean)/10000.0
+    bidSquared=bidCentered*bidCentered
+    askSquared=askCentered*askCentered
+    qv=(rowSum(bidSquared)+rowSum(askSquared))/20.0
+    q3=(rowSum(bidSquared*bidCentered)+rowSum(askSquared*askCentered))/20.0
+    q4=(rowSum(bidSquared*bidSquared)+rowSum(askSquared*askSquared))/20.0
+
+    // 原文未指定回归方向和残差汇总。固定为 y=股数，x=报价，卖侧残差为十档 RMSE。
+    saleR=rowCorr(txn.sell_qty,txn.sell_price)
+    saleR2=iif(aFull,iif(saleR*saleR>1.0,1.0,saleR*saleR),double(NULL))
+    saleVar=rowVarp(txn.sell_qty)
+    saleError=iif(aFull,iif(saleVar==0,0.0,sqrt(saleVar*(1.0-saleR2))),double(NULL))
+    fullTotals=txn.total_buy_qty>0 and txn.total_sell_qty>0
+    fullPrice=txn.wtavg_buy_price>0 and txn.wtavg_sell_price>0
+    fs=table(txn.security_id as security_id,txn.cash3s as cash3s,ac as ask_cash,bc as bid_cash,
+          bm as bid_mean,am as ask_mean,iif(has20 and qv>0,q4/(qv*qv),double(NULL)) as depth_k,
+          iif(has20 and qv>0,q3/pow(qv,1.5),double(NULL)) as depth_s,
+          bm/b1 as bid_anchor,am/a1 as ask_anchor,bm/b1+am/a1 as ratio_sum,
+          (am-bm)/mid as spread_norm,mid as mid,mid/bm as mid_bid_ratio,
+          iif(inside and txn.last_price>0,double(txn.last_price>a1),double(NULL)) as above_ask,
+          iif(inside and txn.last_price>0,double(txn.last_price<b1),double(NULL)) as below_bid,
+          iif(txn.last_price>0,txn.last_price,double(NULL)) as last_px,iif(inside,a1-b1,double(NULL)) as spread1,
+          iif(fullPrice,txn.wtavg_buy_price,double(NULL)) as all_bid_px,
+          iif(fullPrice,txn.wtavg_sell_price,double(NULL)) as all_ask_px,
+          iif(fullTotals,(txn.total_buy_qty-txn.total_sell_qty)/(txn.total_buy_qty+txn.total_sell_qty),double(NULL)) as qty_imb,
+          iif(fullTotals,txn.total_buy_qty/txn.total_sell_qty,double(NULL)) as qty_ratio,
+          ac-bc as cash_imb,(ac-bc)/(ac+bc) as cash_imb_p,
+          iif(aFull,rowBeta(txn.sell_qty,txn.sell_price),double(NULL)) as ask_beta,
+          iif(bFull,rowBeta(txn.buy_qty,txn.buy_price),double(NULL)) as bid_beta,
+          saleR2 as ask_r2,saleError as ask_rmse,int(has20) as n_full)
+    // 统计列由 Python 的因子字典生成，81 条定义只维护一处。
+    return select d as trade_date,security_id,market as market_text,
+        count(*) as n_slots,sum(n_full) as n_full_slots,count(cash3s) as n_cash_slots,
+        __GTJA_STATS__ from fs group by security_id
+}
+
+def gjSaveDay(path,d,mkt,uni){
+    syms=exec security_id from uni where trade_date=d,exchange=mkt
+    if(size(syms)==0){throw "No universe for date and market"}
+    dest="快照日值"
+    if(existsTable(path,dest)){
+        saved=exec security_id from loadTable(path,dest) where trade_date=d,exchange=mkt
+        syms=syms[not (syms in saved)]
+    }
+    if(size(syms)==0){return 0}
+    for(i in 0..int(floor((size(syms)-1)/384.0))){
+        ids=syms[(384*i)..min([size(syms)-1,384*i+383])]
+        result=gjDaily(d,mkt,ids)
+        clean=select * from result
+        clean[`exchange]=symbol(clean.market_text)
+        dropColumns!(clean,`market_text)
+        if(!existsTable(path,dest)){
+            createPartitionedTable(database(path),clean,dest,`trade_date,sortColumns=`security_id`trade_date,keepDuplicates=LAST)
+        }
+        tableInsert(loadTable(path,dest),clean)
+    }
+    return size(syms)
+}
+
+def gjCollect(path,uni,days){
+    for(d in days){
+        for(mkt in ["SH","SZ"]){
+            print("Start " + string(d) + " " + mkt)
+            n=gjSaveDay(path,d,mkt,uni)
+            print("Finished " + string(d) + " " + mkt + " requested=" + string(n))
+        }
+    }
+}

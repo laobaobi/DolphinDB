@@ -1,0 +1,57 @@
+// 按已观测的逐笔撤单事件聚合。两市统一采用连续竞价，不读取原委托价格。
+def cxDaily(d, market, syms, tailStart=14:27:00.000){
+    if(market=="SH"){
+        raw=select security_id,channel_no,long(appl_seq) as event_id,trade_time,
+              long(order_no) as order_id,long(order_qty) as qty,side in ["B","S"] as has_side
+            from loadTable("dfs://demo_level2_stock_db","entrust")
+            where trade_date=d,exchange="SH",order_type="D",security_id in syms,
+                  ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+                   (trade_time>=13:00:00.000 and trade_time<14:57:00.000))
+    }else{
+        raw=select security_id,channel_no,long(appl_seq) as event_id,trade_time,
+              long(iif(nullFill(buy_no,0)>0,buy_no,sell_no)) as order_id,long(trade_qty) as qty,
+              (nullFill(buy_no,0)>0)!=(nullFill(sell_no,0)>0) as has_side
+            from loadTable("dfs://demo_level2_stock_db","trade")
+            where trade_date=d,exchange="SZ",trade_type="4",security_id in syms,
+                  ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+                   (trade_time>=13:00:00.000 and trade_time<14:57:00.000))
+    }
+    check=select count(*) as raw_events,sum(long(nullFill(qty,0))) as raw_qty
+        from raw group by security_id
+    valid=select * from raw where qty>0,order_id>0,event_id>0,isValid(channel_no),has_side==true
+    uniqueEvents=select count(*) as records,min(trade_time) as tm,max(trade_time) as tm_end,
+          min(qty) as qty,max(qty) as qty_max,min(order_id) as oid,max(order_id) as oid_max
+        from valid group by security_id,channel_no,event_id
+    minutes=select sum(records) as good_rows,count(*) as n,sum(qty) as volume
+        from uniqueEvents where tm==tm_end,qty==qty_max,oid==oid_max
+        group by security_id,bar(tm,60000) as minute_start
+    // 早盘和尾盘各取 30 分钟。收盘集合竞价之前以 14:57 为共同结束点。
+    totals=select sum(good_rows) as good_rows,sum(n) as cancel_count,sum(volume) as cancel_qty,
+          count(*) as active_minute_count,
+          sum(iif(minute_start<10:00:00.000,n,0)) as open_count,
+          sum(iif(minute_start>=tailStart,n,0)) as close_count,
+          sum(iif(minute_start>=13:00:00.000,volume,0l)) as afternoon_qty
+        from minutes group by security_id
+    result=select d as trade_date,market as exchange,* from lj(check,totals,`security_id)
+    result[`exchange]=symbol(result.exchange)
+    result[`security_id]=symbol(result.security_id)
+    return result
+}
+
+def cxCollect(path, universe, days){
+    for(d in days){
+        for(mkt in ["SH","SZ"]){
+            syms=exec security_id from universe where trade_date=d,exchange==mkt
+            if(size(syms)==0){throw "Empty cash-equity universe"}
+            print("Calculating " + string(d) + " " + mkt + " stocks=" + string(size(syms)))
+            z=cxDaily(d,mkt,syms)
+            if(size(z)==0){throw "No cancellation records"}
+            if(!existsTable(path,"cancel_daily")){
+                createPartitionedTable(database(path),z,"cancel_daily",`trade_date,
+                    sortColumns=`security_id`trade_date,keepDuplicates=LAST)
+            }
+            tableInsert(loadTable(path,"cancel_daily"),z)
+            print("Saved " + string(d) + " " + mkt + " stocks=" + string(size(z)))
+        }
+    }
+}

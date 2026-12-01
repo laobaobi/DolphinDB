@@ -1,0 +1,71 @@
+// 官方沪市委托还原引擎的小样本核验。所有输入和输出都是会话内存表。
+def qbSseEngineEvents(d, symbols, ch, engineName){
+    rawOrders=loadTable("dfs://demo_level2_stock_db","entrust")
+    rawTrades=loadTable("dfs://demo_level2_stock_db","trade")
+
+    orders=select security_id, trade_time, iif(order_type=="S",-1,0) as source_kind,
+                  iif(order_type=="A",2,iif(order_type=="D",10,-1)) as event_kind,
+                  long(round(order_price*10000,0)) as px, long(order_qty) as qty,
+                  iif(side=="B",1,iif(side=="S",2,int(NULL))) as bs,
+                  long(order_no) as buy_id, long(order_no) as sell_id, long(appl_seq) as seq
+           from rawOrders
+           where trade_date=d, exchange="SH", channel_no=ch, security_id in symbols,
+                 (order_type=="S" or (order_type in ["A","D"] and side in ["B","S"] and order_no>0))
+    trades=select security_id, trade_time, 1 as source_kind, 0 as event_kind,
+                  long(round(trade_price*10000,0)) as px, long(trade_qty) as qty,
+                  iif(side=="B",1,iif(side=="S",2,iif(buy_no>sell_no,1,2))) as bs,
+                  long(buy_no) as buy_id, long(sell_no) as sell_id, long(appl_seq) as seq
+           from rawTrades
+           where trade_date=d, exchange="SH", channel_no=ch, security_id in symbols,
+                 trade_price>0, trade_qty>0, buy_no>0, sell_no>0
+    events=select * from unionAll(orders,trades) order by seq
+    if(size(events)==0){throw "No Shanghai events for this date/channel"}
+    if(size(events)!=count(distinct(events.seq))){throw "Duplicate business sequence in engine input"}
+    columns=["security_id","trade_time","source_kind","event_kind","px","qty","bs","buy_id","sell_id","seq"]
+    types=[SYMBOL,TIME,INT,INT,LONG,LONG,INT,LONG,LONG,LONG]
+    blank=table(1:0,columns,types)
+    result=table(1:0,columns join ["order_mark","order_index"],types join [INT,LONG])
+    mapping=dict(["codeColumn","typeColumn","priceColumn","qtyColumn","buyOrderColumn",
+                  "sellOrderColumn","sideColumn","msgTypeColumn"],
+                 ["security_id","event_kind","px","qty","buy_id","sell_id","bs","source_kind"])
+    engineHandle=createSSEOrderReconstructionEngine(engineName,blank,result,mapping)
+    engineHandle.append!(events)
+
+    return [orders,trades,result]
+}
+
+def qbSseEngineAudit(d, symbols, ch, engineName){
+    bundle=qbSseEngineEvents(d,symbols,ch,engineName)
+    orders=bundle[0]
+    trades=bundle[1]
+    result=bundle[2]
+    // 主动侧订单金额覆盖率用连续竞价窗口，与原审计口径保持一致。
+    observed=select security_id, bs, iif(bs==1,buy_id,sell_id) as order_id,
+                    px, qty, seq, trade_time from trades
+    allFills=select sum(qty) as traded_qty, min(px) as min_fill_px, max(px) as max_fill_px
+             from observed group by security_id, bs, order_id
+    observedCash=select sum(double(px)*qty/10000.0) as amount
+                 from observed where ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+                                      (trade_time>=13:00:00.000 and trade_time<15:00:00.000))
+                 group by security_id, bs, order_id
+    restored=select count(*) as order_rows, first(order_mark) as mark, first(px) as engine_px, first(qty) as engine_qty
+             from result where source_kind=0, event_kind in [1,2,3]
+             group by security_id, bs, iif(bs==1,buy_id,sell_id) as order_id
+    comparison=lj(lj(observedCash,allFills,["security_id","bs","order_id"]),
+                  restored,["security_id","bs","order_id"])
+    original=select count(*) as raw_order_n, first(px) as observed_limit
+             from orders where source_kind=0, event_kind=2, px>0
+             group by security_id, bs, iif(bs==1,buy_id,sell_id) as order_id
+    matched=lj(comparison,original,["security_id","bs","order_id"])
+    metrics=select count(*) as active_orders, sum(amount) as amount,
+                   sum(iif(order_rows==1,amount,0.0)) as amount_with_engine_order,
+                   sum(iif(order_rows==1 and mark==1,amount,0.0)) as amount_with_inferred_price,
+                   sum(iif(order_rows==1 and raw_order_n==1 and engine_px==observed_limit,amount,0.0)) as amount_with_verified_limit,
+                   sum(iif(order_rows==1 and mark==1,1,0)) as instant_orders,
+                   sum(iif(order_rows==1 and mark==1 and engine_qty==traded_qty,1,0)) as instant_qty_matches,
+                   sum(iif(order_rows==1 and mark==1 and
+                           engine_px==iif(bs==1,max_fill_px,min_fill_px),1,0)) as instant_price_at_fill_extreme,
+                   sum(iif(order_rows==1 and mark==1 and min_fill_px!=max_fill_px,1,0)) as instant_multiple_prices
+            from matched group by security_id
+    return select d as trade_date, ch as channel_no, * from metrics
+}

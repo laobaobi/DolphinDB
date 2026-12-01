@@ -1,0 +1,47 @@
+// 以完整的股票交易日日历作左表。信号日的日因子输入只用于后续日期的窗口。
+def ptSignal(joined,fid,preformed,window){
+    if(preformed){return dtSignal(joined,fid,true)}
+    signal=select trade_date,security_id,exchange,di,r5,return_date,forward_return from joined
+    signal[`daily_value]=joined[fid]
+    rolled=select *, iif(di-move(di,window)==window and move(mcount(daily_value,window),1)==window,
+             move(mavg(daily_value,window),1),double(NULL)) as prior_value
+         from signal context by security_id csort di
+    rolled[fid]=rolled.prior_value
+    return dtSignal(rolled,fid,true)
+}
+
+def ptRun(path,snap,cancel,order,days,labels,meta,flow5,flow10){
+    cal=table(days as trade_date,(0..(size(days)-1)) as di)
+    spine=ej(labels,cal,`trade_date)
+    entries=select 2025.03.10 as factor_date, factor_id,name,market,source,group_name from meta
+    gjAppend(path,"因子清单",entries,`factor_date,`factor_id`factor_date)
+    for(group in ["flow","order","cancel","snap"]){
+        ids=exec factor_id from meta where group_name==group
+        base=dtDayValues(snap,cancel,order,group,ids,labels,flow5)
+        fields=`trade_date`security_id join ids
+        for(window in [5,10]){
+            raw=base
+            if(group=="flow" and window==10){raw=flow10}
+            joined=lj(spine,sql(select=sqlCol(fields),from=raw).eval(),`trade_date`security_id)
+            vals=gjValueSchema()
+            metrics=table(1:0,`factor_date`factor_id`market`n_paired`ic`rank_ic`q1`q2`q3`q4`q5`spread,
+                        [DATE,SYMBOL,SYMBOL,LONG,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE])
+            for(fid in ids){
+                result=ptSignal(joined,fid,group=="flow",window)
+                if(size(result)==0){throw "Missing signal for "+string(fid)}
+                vals.append!(result)
+                for(scope in ["ALL","SH","SZ"]){
+                    if(fid==`close_sell_fill and scope!="SZ"){continue}
+                    pool=result
+                    if(scope!="ALL"){pool=select * from result where exchange==scope}
+                    ev=gjMetrics(pool,scope)
+                    metrics.append!(ev)
+                }
+            }
+            tag=iif(window==5,"五日","十日")
+            gjAppend(path,tag+"因子值",vals,`factor_date,`factor_id`security_id`factor_date)
+            gjAppend(path,tag+"评价",metrics,`factor_date,`factor_id`market`factor_date)
+            print("Saved "+tag+" "+group+", "+string(size(vals))+" stock-days")
+        }
+    }
+}

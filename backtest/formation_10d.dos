@@ -1,0 +1,75 @@
+// 十日形成，共用现有次日收益和五分组评价。近五日收益控制项保持原口径。
+def dtSignal(dayValues, fid, preformed){
+    signal=select trade_date,security_id,exchange,di,r5,return_date,forward_return from dayValues
+    signal[`daily_value]=dayValues[fid]
+    if(preformed){
+        rolled=select *,daily_value as raw_value from signal
+    }else{
+        rolled=select *,iif(di-move(di,9)==9 and mcount(daily_value,10)==10,mavg(daily_value,10),double(NULL)) as raw_value
+               from signal context by security_id csort di
+    }
+    eligible=select * from rolled where isValid(raw_value),isValid(r5)
+    centered=select trade_date,security_id,exchange,raw_value,return_date,forward_return,
+             raw_value-avg(raw_value)-(r5-avg(r5))*covar(raw_value,r5)/nullIf(var(r5),0.0) as factor_value
+             from eligible context by trade_date,exchange
+    vals=select trade_date as factor_date,15:00:00.000 as factor_time,security_id,exchange,
+                string(fid) as id_text,raw_value,factor_value,return_date,forward_return
+          from centered where isValid(factor_value)
+    return select factor_date,factor_time,security_id,exchange,symbol(id_text) as factor_id,
+                  raw_value,factor_value,return_date,forward_return from vals
+}
+
+def dtDayValues(snap,cancel,order,group,ids,labels,flow){
+        if(group=="flow"){
+            daily=flow
+        }else if(group=="cancel"){
+            c=select * from loadTable(cancel,"cancel_daily") where trade_date between 2025.03.03:2025.03.31
+            c=lj(c,select trade_date,security_id,quoted from labels,`trade_date`security_id)
+            daily=select trade_date,security_id,exchange,
+                  double(cancel_count)/active_minute_count as cx_count_per_active_minute,
+                  double(close_count-open_count)/cancel_count as cx_close_minus_open_count_share,
+                  double(open_count)/cancel_count as cx_open_count_share,
+                  double(afternoon_qty)/cancel_qty as cx_afternoon_vol_share
+                  from c where quoted==true,double(good_rows)/raw_events>=0.99,cancel_count>0,cancel_qty>0,
+                      active_minute_count between 1:237, open_count+close_count<=cancel_count,
+                      afternoon_qty>=0,afternoon_qty<=cancel_qty
+        }else{
+            fields=`trade_date`security_id`exchange join ids
+            if(group=="order"){
+                src=select * from loadTable(order,"order_daily") where trade_date between 2025.03.03:2025.03.31
+            }else{
+                src=select * from loadTable(snap,"快照日值") where trade_date between 2025.03.03:2025.03.31
+            }
+            daily=sql(select=sqlCol(fields),from=src).eval()
+        }
+    return daily
+}
+
+def dtRun(path,snap,cancel,order,days,labels,meta,flow){
+    cal=table(days as trade_date,(0..(size(days)-1)) as di)
+    entries=select 2025.03.14 as factor_date, factor_id,name,market,source,group_name from meta
+    gjAppend(path,"因子清单",entries,`factor_date,`factor_id`factor_date)
+    for(group in ["flow","order","cancel","snap"]){
+        ids=exec factor_id from meta where group_name==group
+        daily=dtDayValues(snap,cancel,order,group,ids,labels,flow)
+        joined=lj(ej(daily,cal,`trade_date),labels,`trade_date`security_id)
+        vals=gjValueSchema()
+        metrics=table(1:0,`factor_date`factor_id`market`n_paired`ic`rank_ic`q1`q2`q3`q4`q5`spread,
+                     [DATE,SYMBOL,SYMBOL,LONG,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE])
+        for(fid in ids){
+            result=dtSignal(joined,fid,group=="flow")
+            if(size(result)==0){throw "No D10 signal for "+string(fid)}
+            vals.append!(result)
+            for(scope in ["ALL","SH","SZ"]){
+                if(fid==`close_sell_fill and scope!="SZ"){continue}
+                pool=result
+                if(scope!="ALL"){pool=select * from result where exchange==scope}
+                ev=gjMetrics(pool,scope)
+                metrics.append!(ev)
+            }
+        }
+        gjAppend(path,"十日因子值",vals,`factor_date,`factor_id`security_id`factor_date)
+        gjAppend(path,"十日评价",metrics,`factor_date,`factor_id`market`factor_date)
+        print("Saved "+group+", "+string(size(ids))+" factors, "+string(size(vals))+" stock-days")
+    }
+}

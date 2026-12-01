@@ -1,0 +1,46 @@
+// 沪市订单还原质量试验。只读原始库，返回主动订单级的核对结果。
+// 有唯一新增挂单的订单，用挂单前同一主动订单的成交量补回原委托量。
+// 无新增挂单时保留已成交量和成交金额代理，但原委托价、原委托金额留空。
+def qbtShanghaiAudit(d, symbols){
+    ticks = loadTable("dfs://demo_level2_stock_db", "trade")
+    orders = loadTable("dfs://demo_level2_stock_db", "entrust")
+
+    fills = select security_id, channel_no, side as order_side,
+                   iif(side=="B",buy_no,sell_no) as order_id,
+                   appl_seq as fill_seq, trade_qty, trade_amt, trade_price
+            from ticks
+            where trade_date=d, exchange="SH", security_id in symbols,
+                  side in ["B","S"], trade_qty>0, trade_price>0, trade_amt>0,
+                  ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+                   (trade_time>=13:00:00.000 and trade_time<15:00:00.000))
+    adds = select count(*) as add_n, first(appl_seq) as add_seq,
+                  first(order_price) as resting_price, first(order_qty) as remaining_qty
+           from orders
+           where trade_date=d, exchange="SH", security_id in symbols,
+                 order_type="A", side in ["B","S"], order_no>0
+           group by security_id, channel_no, order_no as order_id, side as order_side
+
+    linked = lj(fills, adds, ["security_id","channel_no","order_id","order_side"])
+    audit = select count(*) as fill_n, sum(trade_qty) as filled_qty, sum(trade_amt) as filled_amount,
+                   min(fill_seq) as first_fill_seq, max(fill_seq) as last_fill_seq,
+                   first(add_n) as add_n, first(add_seq) as add_seq,
+                   first(resting_price) as resting_price, first(remaining_qty) as remaining_qty,
+                   sum(iif(isValid(add_seq) and fill_seq<add_seq,trade_qty,0.0)) as pre_add_qty,
+                   sum(iif(isValid(add_seq) and fill_seq==add_seq,trade_qty,0.0)) as same_seq_qty,
+                   sum(iif(isValid(resting_price) and
+                         ((order_side=="B" and trade_price>resting_price+0.0001) or
+                          (order_side=="S" and trade_price<resting_price-0.0001)),
+                         trade_qty,0.0)) as price_conflict_qty
+            from linked
+            group by security_id, channel_no, order_side, order_id
+    quality = select *, isValid(order_id) and order_id>0 and add_n==1 and
+                     add_seq>0 and first_fill_seq>0 and resting_price>0 and remaining_qty>0 and
+                     same_seq_qty==0 and price_conflict_qty==0 and
+                     remaining_qty+pre_add_qty>=filled_qty as priceable
+              from audit
+
+    return select d as trade_date, *, filled_amount/filled_qty as execution_vwap,
+                  iif(priceable,remaining_qty+pre_add_qty,double(NULL)) as reconstructed_qty,
+                  iif(priceable,resting_price*(remaining_qty+pre_add_qty),double(NULL)) as reconstructed_amount
+           from quality
+}

@@ -1,0 +1,56 @@
+// 深市逐笔只在 DolphinDB 中关联。返回少量日级充分统计量，供 5 日因子复算。
+def qbtDaily(d, symbols){
+    ticks = loadTable("dfs://demo_level2_stock_db", "trade")
+    orders = loadTable("dfs://demo_level2_stock_db", "entrust")
+    snaps = loadTable("dfs://demo_level2_stock_db", "snapshot")
+
+    // 只保留有效成交。未知主动方向仍纳入成交额覆盖率的分母。
+    prints = select security_id, channel_no, side as aggressor, trade_time, trade_amt,
+                    trade_price, trade_qty,
+                    iif(side=="B",buy_no,sell_no) as order_id,
+                    iif(side=="B","1",iif(side=="S","2","")) as order_side
+             from ticks
+             where trade_date=d, security_id in symbols, exchange="SZ", trade_type="F",
+                   trade_price>0, trade_qty>0, trade_amt>0,
+                   ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+                    (trade_time>=13:00:00.000 and trade_time<15:00:00.000))
+
+    // 先检查键唯一，再判断是否有原委托价格。重复、无价格和缺失都留为未知。
+    original = select count(*) as n, first(order_price) as op, first(order_qty) as oq
+               from orders
+               where trade_date=d, security_id in symbols, exchange="SZ", side in ["1","2"]
+               group by security_id, channel_no, appl_seq as order_id, side as order_side
+    eligible = select security_id, channel_no, order_id, order_side, op*oq as order_value,
+                      op, oq from original where n=1, op>0, oq>0
+    // 连接键使用同一类型；两侧列均按证券、频道、编号和买卖方向排列。
+    linked = lj(prints, eligible, ["security_id","channel_no","order_id","order_side"])
+
+    minute = select sum(iif(isValid(order_value) and order_value>=200000 and order_value<1000000,
+                          iif(aggressor=="B",trade_amt,-trade_amt),0.0)) as net,
+                    sum(iif(isValid(order_value),trade_amt,0.0)) as matched_amount,
+                    sum(trade_amt) as total_amount,
+                    sum(iif(abs(trade_amt/(trade_price*trade_qty)-1)>0.01,trade_amt,0.0)) as amount_unit_mismatch,
+                    sum(iif(isValid(order_value) and
+                            (trade_qty>oq or (aggressor=="B" and trade_price>op+0.0001) or
+                             (aggressor=="S" and trade_price<op-0.0001)),trade_amt,0.0)) as order_consistency_mismatch
+             from linked group by security_id, bar(trade_time,60000) as minute_start
+    // 未分类成交若可能翻转净方向，该分钟留空，避免把未知当作零。
+    valid_sign = select *,
+                     iif(total_amount==matched_amount or abs(net)>total_amount-matched_amount,
+                         double(sign(net)),double(NULL)) as flow_sign
+                 from minute
+    agg = select sum(flow_sign) as sign_sum, count(flow_sign) as sign_n,
+                 sum(iif(minute_start<10:00:00.000,flow_sign,double(NULL))) as early_sum,
+                 count(iif(minute_start<10:00:00.000,flow_sign,double(NULL))) as early_n,
+                 sum(iif(minute_start>=14:30:00.000,flow_sign,double(NULL))) as late_sum,
+                 count(iif(minute_start>=14:30:00.000,flow_sign,double(NULL))) as late_n,
+                 sum(matched_amount) as matched_amount, sum(total_amount) as total_amount,
+                 sum(amount_unit_mismatch) as amount_unit_mismatch,
+                 sum(order_consistency_mismatch) as order_consistency_mismatch
+          from valid_sign group by security_id
+    prices = select security_id, open_price, close_price, pre_close
+             from snaps
+             where trade_date=d, security_id in symbols, exchange="SZ", trade_time>=14:59:00.000
+             context by security_id csort trade_time, update_time limit -1
+    return lj(prices, agg, "security_id")
+}

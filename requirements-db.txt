@@ -1,0 +1,6 @@
+-r requirements.txt
+dolphindb==3.0.6.2
+pyarrow==26.0.1
+alphalens-reloaded==0.4.6
+empyrical-reloaded==0.5.12
+python-dotenv==1.2.4

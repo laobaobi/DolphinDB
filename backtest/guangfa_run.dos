@@ -1,0 +1,87 @@
+// 两个独立目标库，各自仅写日频研究数据。日历序号阻止滚动窗口跨越停牌缺口。
+def gfAppend(path,name,t,keys){
+    if(!existsTable(path,name)){
+        createPartitionedTable(database(path),t,name,`trade_date,sortColumns=keys,keepDuplicates=LAST)
+    }
+    tableInsert(loadTable(path,name),t)
+}
+def gfFinish(path,fields,market,days){
+    source=loadTable(path,"order_daily")
+    base=select * from source where exchange==market
+    indices=0..(size(days)-1)
+    dated=table(days as trade_date,indices as di)
+    base=ej(base,dated,`trade_date)
+    p=select *,iif(next(di)==di+1 and next(open_price)>0 and next(close_price)>0,next(close_price)/next(open_price)-1,double(NULL)) as label,
+        iif(di-move(di,5)==5 and msum(int(abs(pre_close-prev(close_price))<=0.005),5)==5,close_price/move(close_price,5)-1,double(NULL)) as r5
+        from base context by security_id csort di
+    for(field in fields){
+        col=p[field]
+        x=select trade_date,di,security_id,exchange,label,r5 from p
+        x[`raw_day]=col
+        roll=select *,iif(di-move(di,4)==4 and mcount(raw_day,5)==5,mavg(raw_day,5),double(NULL)) as raw_5d from x context by security_id csort di
+        usable=select * from roll where isValid(raw_5d),isValid(r5)
+        vals=select trade_date,security_id,exchange,string(field) as factor_id,raw_5d,
+            raw_5d-avg(raw_5d)-(r5-avg(r5))*covar(raw_5d,r5)/var(r5) as factor_value,label from usable context by trade_date
+        vals=select * from vals where isValid(factor_value)
+        if(size(vals)==0){throw "Empty five-day signal: "+string(field)}
+        vals[`factor_id]=symbol(vals.factor_id)
+        gfAppend(path,"factor_values_5d",vals,`factor_id`security_id`trade_date)
+        layers=select *,rank(factor_value,true,5) as bucket from vals context by trade_date
+        ev=select first(exchange) as exchange,first(factor_id) as factor_id,count(*) as n,
+            corr(factor_value,label) as ic,spearmanr(factor_value,label) as rank_ic,
+            avg(iif(bucket==0,label,double(NULL))) as q1,avg(iif(bucket==1,label,double(NULL))) as q2,
+            avg(iif(bucket==2,label,double(NULL))) as q3,avg(iif(bucket==3,label,double(NULL))) as q4,
+            avg(iif(bucket==4,label,double(NULL))) as q5 from layers where isValid(label) group by trade_date
+        gfAppend(path,"daily_evaluation_5d",ev,`exchange`factor_id`trade_date)
+    }
+}
+def gfRun(market,days,gfPath,modPath){
+    raw=loadTable("dfs://demo_level2_stock_db","trade")
+    fields=`long_buy`long_sell`big_buy_small_sell`amihud_mid`book_cost
+    mods=`duration_gap`recovery
+    if(market=="SZ"){
+        fields=fields join `open_buy_cancel`close_sell_fill`market_share`market_sell_limit
+        mods=mods join `cancel_gap`urgency_gap
+    }
+    for(d in days){
+        print(string(now())+" universe "+market+" "+string(d))
+        pairs=select distinct security_id,channel_no from raw where trade_date=d,exchange=market,
+            trade_price>0,trade_qty>0,buy_no>0,sell_no>0,trade_time>=09:30:00.000,trade_time<14:57:00.000
+        // 两库同一股票日都已写入才跳过；中断后可继续已验证的批次。
+        if(existsTable(gfPath,"order_daily") and existsTable(modPath,"order_daily")){
+            doneG=exec security_id from loadTable(gfPath,"order_daily") where trade_date=d,exchange==market
+            doneM=exec security_id from loadTable(modPath,"order_daily") where trade_date=d,exchange==market
+            pairs=select * from pairs where not (security_id in doneG and security_id in doneM)
+        }
+        if(market=="SH"){
+            pairs=select * from pairs where (security_id like "600%.SH" or security_id like "601%.SH" or security_id like "603%.SH" or security_id like "605%.SH" or security_id like "688%.SH" or security_id like "689%.SH")
+            if(count(distinct(pairs.security_id))!=size(pairs)){throw "Multiple continuous channels"}
+        }else{
+            pairs=select distinct security_id from pairs where (security_id like "000%.SZ" or security_id like "001%.SZ" or security_id like "002%.SZ" or security_id like "003%.SZ" or security_id like "300%.SZ" or security_id like "301%.SZ")
+            update pairs set channel_no=0
+        }
+        for(ch in distinct(pairs.channel_no)){
+            syms=exec security_id from pairs where channel_no==ch
+            for(start in 0:(1+int(floor((size(syms)-1)/24.0)))){
+                firstIdx=start*24
+                lastIdx=min([firstIdx+23,size(syms)-1])
+                batch=syms[firstIdx..lastIdx]
+                tag=market+" "+string(d)+" ch="+string(ch)+" batch="+string(start)+" first="+string(batch[0])
+                print(string(now())+" compute "+tag)
+                z=gfBatch(d,batch,market,ch)
+                print(string(now())+" closing_snapshot "+tag)
+                z=lj(z,flowPrices(d,batch),`security_id)
+                if(size(z)==0){continue}
+                z[`exchange]=symbol(take(market,size(z)))
+                commonCols=`trade_date`security_id`exchange`close_price`pre_close`open_price
+                print(string(now())+" write_guangfa "+tag)
+                gfAppend(gfPath,"order_daily",sql(select=sqlCol(commonCols join `long_buy`long_sell`big_buy_small_sell`amihud_mid`book_cost`open_buy_cancel`close_sell_fill`market_share`market_sell_limit),from=z).eval(),`security_id`trade_date)
+                print(string(now())+" write_variants "+tag)
+                gfAppend(modPath,"order_daily",sql(select=sqlCol(commonCols join `duration_gap`recovery`cancel_gap`urgency_gap),from=z).eval(),`security_id`trade_date)
+                print(string(now())+" committed "+tag+" rows="+string(size(z)))
+            }
+        }
+    }
+    gfFinish(gfPath,fields,market,days)
+    gfFinish(modPath,mods,market,days)
+}

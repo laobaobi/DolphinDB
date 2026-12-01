@@ -1,0 +1,87 @@
+// 深市收盘集合竞价。以股票、频道和卖单号重建 14:57 的存量卖单余额。
+def caDaily(d, syms){
+    orderKey=`security_id`channel_no`oid
+    orders=select count(*) as order_rows,sum(long(order_qty)) as ordered,
+        sum(iif(trade_time>=14:57:00.000,long(order_qty),0l)) as new_qty,
+        sum(iif(trade_time>=14:57:00.000,1l,0l)) as new_rows
+        from loadTable("dfs://demo_level2_stock_db","entrust")
+        where trade_date=d,exchange="SZ",security_id in syms,side=="2",order_qty>0,
+              long(appl_seq)>0,isValid(channel_no),trade_time<=15:00:00.000
+        group by security_id,channel_no,long(appl_seq) as oid
+    trades=select sum(iif(trade_type=="F" and trade_time<14:57:00.000,long(trade_qty),0l)) as prior_filled,
+        sum(iif(trade_type=="4" and trade_time<14:57:00.000,long(trade_qty),0l)) as prior_cancelled,
+        sum(iif(trade_type=="F" and trade_time>=14:57:00.000,long(trade_qty),0l)) as auction_filled
+        from loadTable("dfs://demo_level2_stock_db","trade")
+        where trade_date=d,exchange="SZ",security_id in syms,trade_type in ["F","4"],trade_qty>0,
+              sell_no>0,isValid(channel_no),trade_time<=15:00:00.000,
+              (trade_type=="F" or nullFill(buy_no,0)==0)
+        group by security_id,channel_no,long(sell_no) as oid
+    joined=fj(orders,trades,orderKey)
+    aligned=select security_id,nullFill(order_rows,0) as order_rows,nullFill(ordered,0l) as ordered,
+        nullFill(new_qty,0l) as new_qty,nullFill(new_rows,0l) as new_rows,
+        nullFill(prior_filled,0l) as prior_filled,nullFill(prior_cancelled,0l) as prior_cancelled,
+        nullFill(auction_filled,0l) as auction_filled from joined
+    balance=select *,ordered-prior_filled-prior_cancelled as remaining from aligned
+    legs=select *,iif(order_rows==1 and new_rows==0 and remaining>0,remaining,0l) as carry_qty,
+        iif(order_rows==1 and new_rows==1,new_qty,0l) as clean_new_qty from balance
+    totals=select sum(new_qty) as new_qty,sum(carry_qty) as carry_qty,
+        sum(auction_filled*new_rows) as legacy_new_filled,
+        sum(iif(clean_new_qty>0,auction_filled,0l)) as new_filled,
+        sum(iif(carry_qty>0,auction_filled,0l)) as carry_filled,
+        sum(auction_filled) as all_auction_filled,
+        sum(iif(order_rows==0,auction_filled,0l)) as unmatched_auction_qty,
+        sum(iif(order_rows>1,1l,0l)) as duplicate_orders,
+        sum(iif(order_rows==1 and new_rows==0 and remaining<0,1l,0l)) as negative_balance_orders,
+        sum(iif(order_rows==1 and new_rows==1 and prior_filled+prior_cancelled>0,1l,0l)) as out_of_order_events,
+        sum(iif(order_rows==1 and auction_filled>clean_new_qty+carry_qty,1l,0l)) as overfilled_orders
+        from legs group by security_id
+    compared=select d as trade_date,security_id,`SZ as exchange,new_qty,carry_qty,new_filled,carry_filled,
+        all_auction_filled,unmatched_auction_qty,duplicate_orders,negative_balance_orders,out_of_order_events,overfilled_orders,
+        double(legacy_new_filled)/nullIf(new_qty,0l) as legacy_ratio,
+        double(new_filled+carry_filled)/nullIf(new_qty+carry_qty,0l) as book_raw from totals
+    return select *,iif(unmatched_auction_qty==0 and duplicate_orders==0 and negative_balance_orders==0 and
+        out_of_order_events==0 and overfilled_orders==0 and new_filled+carry_filled==all_auction_filled and book_raw between 0:1,
+        book_raw,double(NULL)) as book_ratio from compared
+}
+
+def caCheckLegacy(rebuilt, old){
+    pair=lj(old,select trade_date,security_id,legacy_ratio from rebuilt,`trade_date`security_id)
+    if(size(pair)==0 or any(!isValid(pair.legacy_ratio)) or any(abs(pair.close_sell_fill-pair.legacy_ratio)>1e-10)){
+        throw "Existing close_sell_fill does not match the rebuilt new-order baseline"
+    }
+}
+
+def caRun(path, old, cal, labels, batchSize){
+    for(d in cal.trade_date){
+        sample=select * from old where trade_date=d
+        if(existsTable(path,"auction_order_daily")){
+            seen=exec security_id from loadTable(path,"auction_order_daily") where trade_date=d
+            sample=select * from sample where !(security_id in seen)
+        }
+        syms=sample.security_id
+        start=0
+        while(start<size(syms)){
+            last=min([start+batchSize-1,size(syms)-1])
+            members=syms[start..last]
+            observed=caDaily(d,members)
+            caCheckLegacy(observed,select * from sample where security_id in members)
+            gjAppend(path,"auction_order_daily",observed,`trade_date,`security_id`trade_date)
+            start=last+1
+        }
+        print("Auction audit finished " + string(d))
+    }
+    daily=select * from loadTable(path,"auction_order_daily") where trade_date in cal.trade_date
+    caCheckLegacy(daily,old)
+    common=select trade_date,security_id,exchange,legacy_ratio,book_ratio from daily
+        where isValid(book_ratio),legacy_ratio between 0:1
+    joined=lj(ej(common,cal,`trade_date),labels,`trade_date`security_id)
+    ids=`legacy_ratio`book_ratio
+    for(fid in ids){
+        v=gjSignal(joined,fid)
+        // 两版保持已发布收盘卖单因子的方向系数 -1。
+        update v set factor_value=-factor_value
+        metrics=gjMetrics(v,"SZ")
+        gjAppend(path,"auction_factor_5d",v,`factor_date,`factor_id`security_id`factor_date)
+        gjAppend(path,"auction_eval_5d",metrics,`factor_date,`factor_id`factor_date)
+    }
+}

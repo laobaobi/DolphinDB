@@ -1,0 +1,147 @@
+// 口径复核日值。原始行情只在服务器读取，旧版结果用于核对同一股票日。
+def saCancelDaily(d,market,syms,source){
+    old=select security_id,raw_events,good_rows,cancel_count,cancel_qty,active_minute_count,
+        open_count,close_count as old_tail,afternoon_qty from source
+        where trade_date=d,exchange=market,security_id in syms
+    changed=cxDaily(d,market,syms,14:30:00.000)
+    paired=ej(old,select security_id,raw_events as v_raw,good_rows as v_good,cancel_count as v_count,
+        cancel_qty as v_qty,active_minute_count as v_minute,open_count as v_open,close_count as new_tail,
+        afternoon_qty as v_afternoon from changed,`security_id)
+    if(size(paired)!=size(old) or any(paired.raw_events!=paired.v_raw) or any(paired.good_rows!=paired.v_good) or
+        any(paired.cancel_count!=paired.v_count) or any(paired.cancel_qty!=paired.v_qty) or
+        any(paired.active_minute_count!=paired.v_minute) or any(paired.open_count!=paired.v_open) or
+        any(paired.afternoon_qty!=paired.v_afternoon) or any(paired.new_tail>paired.old_tail)){
+        throw "Cancellation baseline or monotonicity mismatch"
+    }
+    return select d as trade_date,symbol(take(market,size(paired))) as exchange,security_id,cancel_count,old_tail,new_tail,
+        double(old_tail-open_count)/cancel_count as cancel_reference,
+        double(new_tail-open_count)/cancel_count as cancel_alternative from paired
+}
+
+def saCancelCollect(path,sourcePath,days){
+    source=loadTable(sourcePath,"cancel_daily")
+    for(d in days){
+        for(market in ["SH","SZ"]){
+            members=exec security_id from source where trade_date=d,exchange=market,
+                double(good_rows)/raw_events>=0.99,cancel_count>0,cancel_qty>0,
+                active_minute_count between 1:237,open_count+close_count<=cancel_count,
+                afternoon_qty>=0,afternoon_qty<=cancel_qty
+            if(existsTable(path,"cancel_cutoff_daily")){
+                seen=exec security_id from loadTable(path,"cancel_cutoff_daily") where trade_date=d,exchange=market
+                members=members[!(members in seen)]
+            }
+            offset=0
+            while(offset<size(members)){
+                last=min([offset+511,size(members)-1])
+                z=saCancelDaily(d,market,members[offset..last],source)
+                gjAppend(path,"cancel_cutoff_daily",z,`trade_date,`exchange`security_id`trade_date)
+                offset=last+1
+            }
+            print("Cancellation time audit finished " + string(d) + " " + market)
+        }
+    }
+}
+
+def saCashMoments(x){
+    return select security_id,iif(count(x)>=100,avg(x),double(NULL)) as cash_mean,
+        iif(count(x)>=100,avg(x)/nullIf(std(x),0.0),double(NULL)) as cash_ir,
+        iif(count(x)>=100,skew(x),double(NULL)) as cash_skew from x group by security_id
+}
+
+def saSnapshotPartition(t){
+    q=select * from t context by security_id,slot csort trade_time,update_time limit -1
+    diff=select *,long(slot)-long(prev(slot)) as gap,total_amt-prev(total_amt) as delta,
+        prev(total_amt) as previous from q context by security_id csort slot
+    strict=select security_id,round(delta,2) as x from diff where gap==3000,delta>=0,previous>=0
+    // 只放宽一个缺槽。将 6 秒累积额平均分配到两个 3 秒槽，保留两份权重。
+    missing=select security_id,round(delta,2)/2.0 as x from diff where gap==6000,delta>=0,previous>=0
+    regular=saCashMoments(strict)
+    filled=saCashMoments(unionAll([strict,missing,missing],false))
+    cash=lj(regular,select security_id,cash_mean as alt_cash_mean,cash_ir as alt_cash_ir,cash_skew as alt_cash_skew
+        from filled,`security_id)
+
+    b1=rowAt(q.buy_price,take(0,size(q)))
+    a1=rowAt(q.sell_price,take(0,size(q)))
+    inside=b1>0 and a1>=b1
+    bFull=inside and rowSize(q.buy_price)==10 and rowSize(q.buy_qty)==10 and
+        rowMin(q.buy_price)>0 and rowCount(q.buy_price)==10 and rowMin(q.buy_qty)>0 and rowCount(q.buy_qty)==10
+    aFull=inside and rowSize(q.sell_price)==10 and rowSize(q.sell_qty)==10 and
+        rowMin(q.sell_price)>0 and rowCount(q.sell_price)==10 and rowMin(q.sell_qty)>0 and rowCount(q.sell_qty)==10
+    bc=iif(bFull,rowWsum(q.buy_price,q.buy_qty),double(NULL))
+    ac=iif(aFull,rowWsum(q.sell_price,q.sell_qty),double(NULL))
+    // 反向回归用 rho * sd(报价) / sd(挂量)。先把股数转为浮点并缩放，防止整数求积溢出。
+    askQty=q.sell_qty/10000.0
+    bidQty=q.buy_qty/10000.0
+    // 全部快照统一放大反向斜率，相关系数不变，避免极小方差被数值容差当成零。
+    reverseAsk=rowCorr(q.sell_price,askQty)*sqrt(rowVarp(q.sell_price)/nullIf(rowVarp(askQty),0.0))*10000.0
+    reverseBid=rowCorr(q.buy_price,bidQty)*sqrt(rowVarp(q.buy_price)/nullIf(rowVarp(bidQty),0.0))*10000.0
+    fs=table(q.security_id as security_id,iif(aFull,rowBeta(q.sell_qty,q.sell_price),double(NULL)) as sa,
+        iif(bFull,rowBeta(q.buy_qty,q.buy_price),double(NULL)) as sb,
+        iif(aFull,reverseAsk,double(NULL)) as ra,
+        iif(bFull,reverseBid,double(NULL)) as rb,
+        iif(q.last_price>0,q.last_price,double(NULL)) as lp,iif(inside,(a1+b1)/2.0,double(NULL)) as mid,
+        (ac-bc)/(ac+bc) as imb,
+        iif(q.total_buy_qty>0 and q.total_sell_qty>0,q.total_buy_qty/q.total_sell_qty,double(NULL)) as qtyratio)
+    slope=select security_id,
+        iif(count(iif(isValid(sa) and isValid(lp),1,int(NULL)))>=100,corr(sa,lp),double(NULL)) as ask_last,
+        iif(count(iif(isValid(ra) and isValid(lp),1,int(NULL)))>=100,corr(ra,lp),double(NULL)) as alt_ask_last,
+        iif(count(iif(isValid(sa) and isValid(imb),1,int(NULL)))>=100,corr(sa,imb),double(NULL)) as ask_imb,
+        iif(count(iif(isValid(ra) and isValid(imb),1,int(NULL)))>=100,corr(ra,imb),double(NULL)) as alt_ask_imb,
+        iif(count(iif(isValid(sa) and isValid(qtyratio),1,int(NULL)))>=100,corr(sa,qtyratio),double(NULL)) as ask_ratio,
+        iif(count(iif(isValid(ra) and isValid(qtyratio),1,int(NULL)))>=100,corr(ra,qtyratio),double(NULL)) as alt_ask_ratio,
+        iif(count(iif(isValid(sb) and isValid(mid),1,int(NULL)))>=100,corr(sb,mid),double(NULL)) as bid_mid,
+        iif(count(iif(isValid(rb) and isValid(mid),1,int(NULL)))>=100,corr(rb,mid),double(NULL)) as alt_bid_mid,
+        iif(count(iif(isValid(sb) and isValid(imb),1,int(NULL)))>=100,corr(sb,imb),double(NULL)) as bid_imb,
+        iif(count(iif(isValid(rb) and isValid(imb),1,int(NULL)))>=100,corr(rb,imb),double(NULL)) as alt_bid_imb
+        from fs group by security_id
+    return lj(slope,cash,`security_id)
+}
+
+def saSnapshotDaily(d,market,syms,source){
+    snap=loadTable("dfs://demo_level2_stock_db","snapshot")
+    parts=sqlDS(<select security_id,trade_time,update_time,total_amt,last_price,total_buy_qty,total_sell_qty,
+        buy_price,buy_qty,sell_price,sell_qty,bar(trade_time,3000) as slot from snap
+        where trade_date=d,exchange=market,security_id in syms,
+        ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+         (trade_time>=13:00:00.000 and trade_time<14:57:00.000))>)
+    observed=mr(parts,saSnapshotPartition,,unionAll{,false})
+    old=select security_id,gj_cash3s_mean,gj_cash3s_ir,gj_cash3s_skew,gj_ask_beta_last_corr,
+        gj_ask_beta_imb_corr,gj_ask_beta_ratio_corr,gj_bid_beta_mid_corr,gj_bid_beta_imb_corr
+        from source where trade_date=d,exchange=market,security_id in syms
+    compared=ej(old,observed,`security_id)
+    if(size(compared)!=size(old)){throw "Snapshot stock-day coverage mismatch"}
+    newIds=`cash_mean`cash_ir`cash_skew`ask_last`ask_imb`ask_ratio`bid_mid`bid_imb
+    oldIds=`gj_cash3s_mean`gj_cash3s_ir`gj_cash3s_skew`gj_ask_beta_last_corr`gj_ask_beta_imb_corr`gj_ask_beta_ratio_corr`gj_bid_beta_mid_corr`gj_bid_beta_imb_corr
+    for(k in 0..(size(newIds)-1)){
+        x=compared[newIds[k]]
+        y=compared[oldIds[k]]
+        if(any(isValid(x)!=isValid(y)) or any(abs(x-y)>1e-8*(1.0+abs(y)))){
+            throw "Snapshot baseline mismatch: "+string(oldIds[k])
+        }
+    }
+    return select d as trade_date,symbol(take(market,size(compared))) as exchange,security_id,
+        gj_cash3s_mean,gj_cash3s_ir,gj_cash3s_skew,gj_ask_beta_last_corr,gj_ask_beta_imb_corr,
+        gj_ask_beta_ratio_corr,gj_bid_beta_mid_corr,gj_bid_beta_imb_corr,
+        alt_cash_mean,alt_cash_ir,alt_cash_skew,alt_ask_last,alt_ask_imb,alt_ask_ratio,alt_bid_mid,alt_bid_imb from compared
+}
+
+def saSnapshotCollect(path,sourcePath,days){
+    source=loadTable(sourcePath,"快照日值")
+    for(d in days){
+        for(market in ["SH","SZ"]){
+            members=exec security_id from source where trade_date=d,exchange=market
+            if(existsTable(path,"snapshot_convention_daily_v2")){
+                seen=exec security_id from loadTable(path,"snapshot_convention_daily_v2") where trade_date=d,exchange=market
+                members=members[!(members in seen)]
+            }
+            offset=0
+            while(offset<size(members)){
+                last=min([offset+1023,size(members)-1])
+                z=saSnapshotDaily(d,market,members[offset..last],source)
+                gjAppend(path,"snapshot_convention_daily_v2",z,`trade_date,`exchange`security_id`trade_date)
+                offset=last+1
+            }
+            print("Snapshot convention audit finished " + string(d) + " " + market)
+        }
+    }
+}

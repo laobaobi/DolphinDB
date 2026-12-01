@@ -1,0 +1,109 @@
+// 广发公开思路按本项目口径实现。成交轨迹保留同一订单的主动和被动成交。
+def gfOrders(t, buySide){
+    a=select security_id,channel_no,iif(buySide,buy_no,sell_no) as oid,trade_time,trade_qty from t
+    b=select sum(trade_qty) as shares,(long(max(trade_time))-long(min(trade_time)))/1000.0 as dur
+      from a group by security_id,channel_no,oid
+    return select *,dur>avg(dur)+std(dur) as islong,shares>avg(shares)+std(shares) as isbig,
+        floor(log2(shares)) as qty_bin from b context by security_id
+}
+
+def gfBookCost(px,qty,midPx,sgn){
+    // 以中间价折算十万元名义数量；十档不足时保留缺失。
+    target=100000.0/midPx
+    remain=target
+    cash=0.0
+    for(i in 0:min([size(px),size(qty),10])){
+        if(isValid(px[i]) and px[i]>0 and qty[i]>0){
+            q=min([remain,double(qty[i])])
+            cash+=q*px[i]
+            remain-=q
+            if(remain<=0){break}
+        }
+    }
+    if(remain>0){return double(NULL)}
+    return sgn*(cash/target/midPx-1)
+}
+
+def gfBatch(d,syms,market,ch){
+    tick=loadTable("dfs://demo_level2_stock_db","trade")
+    ent=loadTable("dfs://demo_level2_stock_db","entrust")
+    ss=loadTable("dfs://demo_level2_stock_db","snapshot")
+    t=select security_id,channel_no,buy_no,sell_no,trade_time,trade_price,trade_qty,trade_amt,side
+      from tick where trade_date=d,security_id in syms,exchange=market,(market=="SH" or trade_type=="F"),
+      trade_price>0,trade_qty>0,buy_no>0,sell_no>0,
+      ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or (trade_time>=13:00:00.000 and trade_time<14:57:00.000))
+    b=gfOrders(t,true)
+    s=gfOrders(t,false)
+    br=select avg(double(islong)) as long_buy from b group by security_id
+    sr=select avg(double(islong)) as long_sell from s group by security_id
+    bq=select avg(log(1+dur)) as bd from b group by security_id,qty_bin
+    sq=select avg(log(1+dur)) as sd from s group by security_id,qty_bin
+    adj=select avg(bd-sd) as duration_gap from ej(bq,sq,`security_id`qty_bin) group by security_id
+    bt=select security_id,channel_no,oid as buy_no,isbig as big_buy from b
+    st=select security_id,channel_no,oid as sell_no,isbig as big_sell from s
+    pairs=ej(ej(t,bt,`security_id`channel_no`buy_no),st,`security_id`channel_no`sell_no)
+    pr=select sum(iif(big_buy and not big_sell,trade_amt,0.0))/sum(trade_amt) as big_buy_small_sell from pairs group by security_id
+    book=select last(buy_price) as bp,last(sell_price) as ap,last(buy_qty) as bq,last(sell_qty) as aq
+         from (select * from ss where trade_date=d,security_id in syms,
+         ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or (trade_time>=13:00:00.000 and trade_time<14:57:00.000))
+         order by security_id,trade_time,update_time) group by security_id,bar(trade_time,60000) as minute_start
+    book=select *, (double(each(first,bp))+double(each(first,ap)))/2.0 as mid_px from book where double(each(first,bp))>0,double(each(first,ap))>=double(each(first,bp))
+    costs=select each(gfBookCost,ap,aq,mid_px,take(1,size(book))) as ac,
+                 each(gfBookCost,bp,bq,mid_px,take(-1,size(book))) as bc,security_id from book
+    depth=select avg((ac+bc)/2) as book_cost from costs group by security_id
+    minuteCash=select sum(trade_amt) as amt from t group by security_id,bar(trade_time,60000) as minute_start
+    px=select *,long(minute_start)-long(prev(minute_start)) as elapsed_ms,abs(log(mid_px/prev(mid_px))) as absret
+         from book context by security_id csort minute_start
+    ill=select avg(absret/amt)*1000000 as amihud_mid from ej(px,minuteCash,`security_id`minute_start) where elapsed_ms==60000 group by security_id
+    if(market=="SZ"){
+        orig=select count(*) as n,first(order_price) as op,first(order_qty) as oq from ent
+            where trade_date=d,security_id in syms,side in ["1","2"]
+            group by security_id,channel_no,long(appl_seq) as oid,iif(side=="1",1,2) as bs
+        valid=select * from orig where n==1,op>0,oq>0
+    }else{
+        name="gf_"+strReplace(string(rand(uuid(),1)[0]),"-","")
+        try{
+            bundle=qbSseEngineEvents(d,syms,ch,name)
+            ob=bundle[2]
+            raw=select count(*) as n,first(px)/10000.0 as op,first(qty) as oq from ob
+                where source_kind==0,event_kind in [1,2,3],px>0,qty>0
+                group by security_id,bs,iif(bs==1,buy_id,sell_id) as oid
+            valid=select *,ch as channel_no from raw where n==1
+            dropStreamEngine(name)
+        }catch(ex){try{dropStreamEngine(name)}catch(ignore){};throw ex}
+    }
+    active=select *,long(iif(side=="B",buy_no,sell_no)) as oid,iif(side=="B",1,iif(side=="S",2,0)) as bs from t
+    joined=lj(active,valid,`security_id`channel_no`oid`bs)
+    f=select sum(iif(op*oq>=200000 and op*oq<1000000,iif(bs==1,trade_amt,-trade_amt),0.0)) as net,
+             sum(iif(op*oq>=200000 and op*oq<1000000,trade_amt,0.0)) as big,
+             sum(iif(isNull(op),trade_amt,0.0)) as missing_amt,sum(trade_amt) as all_amt
+             from joined group by security_id,bar(trade_time,60000) as minute_start
+    f=select *,abs(net)/big as strength from f where big>0,abs(net)>missing_amt,missing_amt/all_amt<=0.05
+    f=select *,percentile(strength,80) as cutoff from f context by security_id
+    future=select security_id,time(long(minute_start)-300000) as minute_start,mid_px as next_mid from book
+    f=ej(ej(f,px,`security_id`minute_start),future,`security_id`minute_start)
+    response=select avg(-sign(net)*log(next_mid/mid_px)) as recovery from f where strength>=cutoff group by security_id
+    out=lj(lj(lj(lj(lj(lj(br,sr,`security_id),pr,`security_id),adj,`security_id),depth,`security_id),ill,`security_id),response,`security_id)
+    if(market=="SZ"){
+        entr=select security_id,channel_no,appl_seq as oid,order_qty,trade_time,side,order_type from ent
+          where trade_date=d,security_id in syms,side in ["1","2"],order_qty>0
+        stats=select sum(order_type=="1" and side=="1") as mb,sum(order_type=="1" and side=="2") as ms,
+          sum(order_type=="2" and side=="1") as lb,sum(order_type=="2" and side=="2") as ls,count(*) as n from entr group by security_id
+        ratio=select security_id,double(mb+ms)/n as market_share,double(ms)/nullIf(ls,0) as market_sell_limit,
+             double(mb)/nullIf(mb+lb,0)-double(ms)/nullIf(ms+ls,0) as urgency_gap from stats
+        canc=select sum(trade_qty) as cq from tick where trade_date=d,security_id in syms,trade_type=="4",
+             trade_time>=09:15:00.000,trade_time<09:20:00.000
+             group by security_id,channel_no,iif(buy_no>0,buy_no,sell_no) as oid
+        early=lj((select * from entr where trade_time>=09:15:00.000,trade_time<09:20:00.000),canc,`security_id`channel_no`oid)
+        ca=select sum(iif(side=="1",nullFill(cq,0),0))/nullIf(sum(iif(side=="1",order_qty,0)),0) as cb,
+            sum(iif(side=="2",nullFill(cq,0),0))/nullIf(sum(iif(side=="2",order_qty,0)),0) as cs from early group by security_id
+        cl=select sum(trade_qty) as executed from tick where trade_date=d,security_id in syms,trade_type=="F",
+             trade_time>=14:57:00.000,trade_time<=15:00:00.000 group by security_id,channel_no,sell_no as oid
+        late=lj((select * from entr where trade_time>=14:57:00.000,trade_time<=15:00:00.000,side=="2"),cl,`security_id`channel_no`oid)
+        cf=select sum(nullFill(executed,0))/sum(order_qty) as close_sell_fill from late group by security_id
+        out=lj(lj(lj(out,ratio,`security_id),ca,`security_id),cf,`security_id)
+    }else{
+        update out set market_share=double(NULL),market_sell_limit=double(NULL),urgency_gap=double(NULL),cb=double(NULL),cs=double(NULL),close_sell_fill=double(NULL)
+    }
+    return select d as trade_date,security_id,long_buy,long_sell,big_buy_small_sell,amihud_mid,book_cost,cb as open_buy_cancel,close_sell_fill,market_share,market_sell_limit,duration_gap,cb-cs as cancel_gap,urgency_gap,recovery from out
+}

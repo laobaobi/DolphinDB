@@ -1,0 +1,96 @@
+// 按项目五日口径保存四类因子，并逐日计算沪深合并及分市场的 IC 和五分组收益。
+def gjAppend(path,dest,t,part,keys){
+    if(size(t)==0){return 0}
+    if(!existsTable(path,dest)){
+        createPartitionedTable(database(path),t,dest,part,sortColumns=keys,keepDuplicates=LAST)
+    }
+    return tableInsert(loadTable(path,dest),t)
+}
+
+def gjValueSchema(){
+    return table(1:0,`factor_date`factor_time`security_id`exchange`factor_id`raw_value`factor_value`return_date`forward_return,
+                 [DATE,TIME,SYMBOL,SYMBOL,SYMBOL,DOUBLE,DOUBLE,DATE,DOUBLE])
+}
+
+def gjCreateCategories(path,names){
+    for(name in names){
+        if(!existsTable(path,name)){
+            createPartitionedTable(database(path),gjValueSchema(),name,`factor_date,
+                sortColumns=`factor_id`security_id`factor_date,keepDuplicates=LAST)
+        }
+    }
+}
+
+def gjMetrics(x,scope){
+    // 对信号日有效因子先进行截面排序。交易标签缺失的股票不改变组内分界。
+    r=select factor_date,factor_id,factor_value,forward_return,
+        (rank(factor_value,true,,true,"average")+1.0)/count(*) as pct
+      from x context by factor_date
+    g=select *,iif(pct<=0.2,1,iif(pct<=0.4,2,iif(pct<=0.6,3,iif(pct<=0.8,4,5)))) as bucket
+      from r where isValid(forward_return)
+    out=select first(factor_id) as factor_id,scope as pool_text,count(*) as n_paired,
+           corr(factor_value,forward_return) as ic,spearmanr(factor_value,forward_return) as rank_ic,
+           avg(iif(bucket==1,forward_return,double(NULL))) as q1,
+           avg(iif(bucket==2,forward_return,double(NULL))) as q2,
+           avg(iif(bucket==3,forward_return,double(NULL))) as q3,
+           avg(iif(bucket==4,forward_return,double(NULL))) as q4,
+           avg(iif(bucket==5,forward_return,double(NULL))) as q5
+        from g group by factor_date
+    t=select factor_date,factor_id,symbol(pool_text) as market,n_paired,ic,rank_ic,q1,q2,q3,q4,q5,q5-q1 as spread
+        from out where n_paired>=20,isValid(rank_ic)
+    return t
+}
+
+def gjSignal(joined,fid){
+    // 同一股票的原始日值须连续有效五日。仅用信号日已知的收益作控制。
+    signal=select trade_date,security_id,exchange,di,r5,return_date,forward_return from joined
+    signal[`raw_day]=joined[fid]
+    roll=select *,iif(di-move(di,4)==4 and mcount(raw_day,5)==5,mavg(raw_day,5),double(NULL)) as raw_value
+        from signal context by security_id csort di
+    eligible=select * from roll where isValid(raw_value),isValid(r5)
+    est=select trade_date,security_id,exchange,raw_value,return_date,forward_return,
+        raw_value-avg(raw_value)-(r5-avg(r5))*covar(raw_value,r5)/nullIf(var(r5),0.0) as factor_value
+        from eligible context by trade_date,exchange
+    out=select trade_date as factor_date,15:00:00.000 as factor_time,security_id,exchange,
+        string(fid) as id_text,raw_value,factor_value,return_date,forward_return
+        from est where isValid(factor_value)
+    return select factor_date,factor_time,security_id,exchange,symbol(id_text) as factor_id,
+        raw_value,factor_value,return_date,forward_return from out
+}
+
+def gjFinish(path,days,labels,meta){
+    whole=loadTable(path,"快照日值")
+    firstDay=min(days)
+    lastDay=max(days)
+    source=select * from whole where trade_date between firstDay:lastDay
+    dayCount=select count(*) as n from (select distinct trade_date,exchange from source) group by exchange
+    if(size(dayCount)!=2 or any(dayCount.n!=size(days))){throw "Incomplete snapshot collection"}
+    // 分类字典记录原文方向和计算式。与结果使用同一交易日分区方案。
+    entries=select firstDay as trade_date,* from meta
+    gjAppend(path,"因子字典",entries,`trade_date,`factor_id`trade_date)
+    calendar=table(days as trade_date,(0..(size(days)-1)) as di)
+    for(dest in distinct(meta.category)){
+        ids=exec factor_id from meta where category==dest
+        cols=`trade_date`security_id`exchange join ids
+        raw=sql(select=sqlCol(cols),from=source).eval()
+        joined=lj(ej(raw,calendar,`trade_date),labels,`trade_date`security_id)
+        values=gjValueSchema()
+        metrics=table(1:0,`factor_date`factor_id`market`n_paired`ic`rank_ic`q1`q2`q3`q4`q5`spread,
+                     [DATE,SYMBOL,SYMBOL,LONG,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE,DOUBLE])
+        for(fid in ids){
+            out=gjSignal(joined,fid)
+            if(size(out)==0){print("No valid signal " + string(fid));continue}
+            values.append!(out)
+            for(scope in ["ALL","SH","SZ"]){
+                slab=out
+                if(scope!="ALL"){slab=select * from out where exchange==scope}
+                ev=gjMetrics(slab,scope)
+                metrics.append!(ev)
+            }
+            print("Evaluated " + string(dest) + " " + string(fid) + " rows=" + string(size(out)))
+        }
+        gjAppend(path,string(dest),values,`factor_date,`factor_id`security_id`factor_date)
+        gjAppend(path,"五日评价",metrics,`factor_date,`factor_id`market`factor_date)
+        print("Saved " + string(dest) + " factors=" + string(size(ids)) + " rows=" + string(size(values)))
+    }
+}

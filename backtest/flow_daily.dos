@@ -1,0 +1,92 @@
+// 每批只返回股票日汇总。原始行情、分钟明细和沪市引擎输出均留在服务端。
+def flowPrices(d, syms){
+    return select security_id, open_price, close_price, pre_close, price_up, price_down, total_qty
+           from loadTable("dfs://demo_level2_stock_db","snapshot")
+           where trade_date=d, security_id in syms, trade_time>=14:59:00.000
+           context by security_id csort trade_time, update_time limit -1
+}
+
+def flowTrades(d, syms, market){
+    raw=loadTable("dfs://demo_level2_stock_db","trade")
+    return select security_id, channel_no, trade_time, trade_price, trade_qty, trade_amt,
+                  iif(side=="B",1,iif(side=="S",2,0)) as bs, long(iif(side=="B",buy_no,sell_no)) as oid
+           from raw where trade_date=d, security_id in syms, exchange=market,
+             (market=="SH" or trade_type=="F"), trade_price>0, trade_qty>0, trade_amt>0,
+             ((trade_time>=09:30:00.000 and trade_time<11:30:00.000) or
+             (trade_time>=13:00:00.000 and trade_time<15:00:00.000))
+}
+
+def flowTier(v){
+    return iif(v<40000,0,iif(v<200000,1,iif(v<1000000,2,3)))
+}
+
+def flowDaily(prints){
+    x=select *, iif(bs==1,trade_amt,-trade_amt) as signed_cash,
+             iif(isValid(op) and op>0 and oq>0 and bs>0,flowTier(op*oq),-1) as tier from prints
+    m=select sum(trade_amt) as a,sum(iif(tier<0,trade_amt,0.0)) as unknown_amt,
+             sum(iif(tier==2,signed_cash,0.0)) as net,sum(iif(tier==2,trade_amt,0.0)) as big,
+             sum(iif(tier==0,signed_cash,0.0)) as small_net,sum(iif(tier==3,signed_cash,0.0)) as huge_net,
+             sum(iif(estimated==1 and tier>=0,trade_amt,0.0)) as proxy_amt,
+             sum(iif(abs(trade_amt/(trade_price*trade_qty)-1)>0.01,trade_amt,0.0)) as unit_err,
+             sum(iif(tier>=0 and (trade_qty>oq or (bs==1 and trade_price>op+0.0001) or
+                    (bs==2 and trade_price<op-0.0001)),trade_amt,0.0)) as order_err
+      from x group by security_id,bar(trade_time,60000) as minute_start
+    z=select *,iif(unknown_amt==0 or abs(net)>unknown_amt,double(sign(net)),double(NULL)) as sg,
+             iif(unknown_amt==0 or abs(small_net)>unknown_amt,double(sign(small_net)),double(NULL)) as ss,
+             iif(unknown_amt==0 or abs(huge_net)>unknown_amt,double(sign(huge_net)),double(NULL)) as hs,
+             net/a as share, net/nullIf(big,0.0) as act from m
+    seqs=select *,iif(long(minute_start)-long(prev(minute_start))==60000,sg*prev(sg),double(NULL)) as persistence
+         from z context by security_id csort minute_start
+    return select sum(a) as total_amount,sum(a-unknown_amt) as matched_amount,
+             sum(proxy_amt) as proxy_amount,sum(unit_err) as unit_err,sum(order_err) as order_err,
+             count(sg) as sn,sum(sg) as s1,sum(sg*sg) as s2,count(share) as mn,
+             sum(share) as v1,sum(pow(share,2)) as v2,sum(pow(share,3)) as v3,sum(pow(share,4)) as v4,
+             sum(net) as net_sum,sum(act) as act_sum,count(act) as act_n,sum(big) as big_sum,sum(abs(net)) as abs_net,
+             sum(iif(minute_start<10:30:00.000,sg,0.0)) as hour1,
+             sum(iif(minute_start<10:30:00.000,sg*sg,0.0)) as hour2,
+             count(iif(minute_start<10:30:00.000,sg,double(NULL))) as hour_n,
+             sum(iif(minute_start<10:00:00.000,sg,0.0)) as early_sum,
+             count(iif(minute_start<10:00:00.000,sg,double(NULL))) as early_n,
+             sum(iif(minute_start>=14:30:00.000,sg,0.0)) as late_sum,
+             count(iif(minute_start>=14:30:00.000,sg,double(NULL))) as late_n,
+             sum(persistence) as pers_sum,count(persistence) as pers_n,
+             sum(sg-ss) as gap_small,count(sg-ss) as small_n,
+             sum(hs-sg) as gap_huge,count(hs-sg) as huge_n
+           from seqs group by security_id
+}
+
+def flowSZ(d,syms){
+    prints=flowTrades(d,syms,"SZ")
+    orig=select count(*) as n,first(order_price) as op,first(order_qty) as oq,
+                first(trade_time) as ot,first(order_type) as kind
+         from loadTable("dfs://demo_level2_stock_db","entrust")
+         where trade_date=d,security_id in syms,exchange="SZ",side in ["1","2"]
+         group by security_id,channel_no,long(appl_seq) as oid,iif(side=="1",1,2) as bs
+    valid=select *,0 as estimated from orig where n==1,op>0,oq>0
+    linked=lj(prints,valid,`security_id`channel_no`oid`bs)
+    // 对照仅取限价、全量在下单同一毫秒成交的主动委托。分档误差按真实成交额加权。
+    fills=select sum(trade_qty) as fq,min(trade_price) as lo,max(trade_price) as hi,
+          min(trade_time) as t0,max(trade_time) as t1,sum(trade_amt) as cash
+          from prints where bs>0 group by security_id,channel_no,oid,bs
+    cmp=ej(fills,valid,`security_id`channel_no`oid`bs)
+    sample=select *,iif(bs==1,hi,lo) as pp from cmp where kind=="2",fq==oq,t0==ot,t1==ot
+    audit=select count(*) as audit_n,sum(cash) as audit_cash,
+          sum(iif(flowTier(op*oq)!=flowTier(pp*oq),cash,0.0)) as switch_cash,
+          sum(iif(flowTier(op*oq)!=flowTier(pp*oq),1,0)) as switch_n,
+          sum(cash*abs(pp/op-1)) as err_cash,
+          sum(iif(flowTier(op*oq)==2,iif(bs==1,cash,-cash),0.0)) as audit_true_net,
+          sum(iif(flowTier(pp*oq)==2,iif(bs==1,cash,-cash),0.0)) as audit_proxy_net
+          from sample group by security_id
+    return lj(lj(flowPrices(d,syms),flowDaily(linked),`security_id),audit,`security_id)
+}
+
+def flowSH(d,syms,ch,engineName){
+    bundle=qbSseEngineEvents(d,syms,ch,engineName)
+    result=bundle[2]
+    rebuilt=select count(*) as n,first(px)/10000.0 as op,first(qty) as oq,first(order_mark==1) as estimated
+            from result where source_kind==0,event_kind in [1,2,3],px>0,qty>0
+            group by security_id,bs,iif(bs==1,buy_id,sell_id) as oid
+    eligible=select * from rebuilt where n==1
+    prints=flowTrades(d,syms,"SH")
+    return lj(flowPrices(d,syms),flowDaily(lj(prints,eligible,`security_id`bs`oid)),`security_id)
+}
